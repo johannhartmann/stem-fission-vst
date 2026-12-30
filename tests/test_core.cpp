@@ -3,11 +3,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <tuple>
 #include <vector>
 
 #include "stem_fission_core/dsp.hpp"
 #include "stem_fission_core/manifest.hpp"
+#include "stem_fission_core/processor.hpp"
 #include "stem_fission_core/sha256.hpp"
+#include "stem_fission_core/wav_io.hpp"
 
 using namespace stem_fission;
 
@@ -84,6 +87,204 @@ void testRealtimePrimitives() {
     const auto dLoud = downmixStereo(stereo, 4, true);
     check(std::abs(dAvg[0] - 0.3f) < 1e-6f, "downmix average");
     check(std::abs(dLoud[0] - 0.5f) < 1e-6f, "downmix loudest channel");
+}
+
+class MockIdentityTransaction final : public ISessionTransaction {
+public:
+    MockIdentityTransaction(int inputs, int outputs, int targetOut, int* callCounter)
+        : inputs_(inputs), outputs_(outputs), targetOut_(targetOut), callCounter_(callCounter) {}
+    bool runSeparatorPass(const float*, int, float* masksOut) override {
+        if (callCounter_) ++(*callCounter_);
+        constexpr int kCh = 2;
+        const std::size_t plane = static_cast<std::size_t>(constants::kSepFrames) * constants::kSepFreqs;
+        const std::size_t total = static_cast<std::size_t>(outputs_) * inputs_ * kCh;
+        std::fill(masksOut, masksOut + 2 * total * plane, 0.0f);
+        if (inputs_ == 2 && outputs_ == 2) {
+            // Identity for both streams: out0 <- in0, out1 <- in1
+            for (int o = 0; o < 2; ++o) {
+                for (int c = 0; c < kCh; ++c) {
+                    const std::size_t mIdx = (static_cast<std::size_t>(o) * inputs_ + o) * kCh + c;
+                    std::fill(masksOut + mIdx * plane, masksOut + (mIdx + 1) * plane, 1.0f);
+                }
+            }
+        } else {
+            // Non-iterative identity on targetOut_
+            for (int c = 0; c < kCh; ++c) {
+                const std::size_t mIdx = (static_cast<std::size_t>(targetOut_) * inputs_ + 0) * kCh + c;
+                std::fill(masksOut + mIdx * plane, masksOut + (mIdx + 1) * plane, 1.0f);
+            }
+        }
+        return true;
+    }
+private:
+    int inputs_, outputs_, targetOut_;
+    int* callCounter_;
+};
+
+class MockIdentityBackend final : public IModelBackend {
+public:
+    MockIdentityBackend(int inputs, int outputs, int targetOut = 0)
+        : inputs_(inputs), outputs_(outputs), targetOut_(targetOut) {}
+    int passCalls = 0;
+    BackendCaps capabilities() const override { return {"MockIdentity", "fp32", 0}; }
+    bool load(const ModelPackManifest&, const std::filesystem::path&,
+              const ModelPackManifest&, const std::filesystem::path&) override { return true; }
+    void unload() override {}
+    std::unique_ptr<ISessionTransaction> beginChunk(const float*) override {
+        return std::make_unique<MockIdentityTransaction>(inputs_, outputs_, targetOut_, &passCalls);
+    }
+private:
+    int inputs_, outputs_, targetOut_;
+};
+
+std::vector<float> makeTestStereo(std::size_t frames, int sr) {
+    std::vector<float> x(2 * frames);
+    for (std::size_t i = 0; i < frames; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(sr);
+        x[i] = static_cast<float>(0.4 * std::sin(2.0 * 3.14159265358979 * 220.0 * t));
+        x[frames + i] = static_cast<float>(0.3 * std::sin(2.0 * 3.14159265358979 * 330.0 * t));
+    }
+    return x;
+}
+
+void testProcessorAndWav() {
+    // 1. Latency / tail reporting
+    EngineConfig latCfg;
+    latCfg.hostSampleRate = 48000;
+    latCfg.liveInferBudgetSec = 6.0;
+    ChunkedSeparatorEngine latEng(latCfg);
+    check(std::abs(latEng.tailLengthSeconds() - 14.0) < 1e-9, "Standard-Live tail == 14.0 s");
+    check(latEng.latencySamples() == 672000, "Standard-Live PDC == 672000 @ 48 kHz");
+
+    // 2. Short chunk (1000 samples, zero-pad + trim) + non-iterative stem index 3 (v1-Small vocals)
+    {
+        EngineConfig cfg;
+        cfg.hostSampleRate = 44100;
+        cfg.channels = 2;
+        cfg.isIterative = false;
+        cfg.inputs = 1;
+        cfg.outputs = 4;
+        cfg.stemChannelIndex = 3;
+        MockIdentityBackend backend(1, 4, 3);
+        ChunkedSeparatorEngine eng(cfg);
+        const auto in = makeTestStereo(1000, 44100);
+        std::vector<float> out(in.size(), 0.0f);
+        OfflineStats st;
+        std::string err;
+        check(eng.processOffline(backend, in.data(), 1000, out.data(), {}, &st, &err), ("short chunk: " + err).c_str());
+        check(st.numChunks == 1 && backend.passCalls == 1, "short chunk count");
+        check(snrDb(in, out) > 100.0, "short chunk identity SNR > 100 dB");
+    }
+
+    // 3. Multi-chunk overlap-add (10 s = 441000 samples -> 2 chunks with 2 s linear crossfade)
+    {
+        EngineConfig cfg;
+        cfg.hostSampleRate = 44100;
+        cfg.channels = 2;
+        cfg.isIterative = false;
+        cfg.inputs = 1;
+        cfg.outputs = 1;
+        cfg.stemChannelIndex = 0;
+        MockIdentityBackend backend(1, 1, 0);
+        ChunkedSeparatorEngine eng(cfg);
+        const std::size_t len = 10 * 44100;
+        const auto in = makeTestStereo(len, 44100);
+        std::vector<float> out(in.size(), 0.0f);
+        OfflineStats st;
+        std::size_t progressCalls = 0;
+        OfflineOptions opts;
+        opts.onProgress = [&](std::size_t, std::size_t) { ++progressCalls; return true; };
+        check(eng.processOffline(backend, in.data(), len, out.data(), opts, &st), "multi-chunk offline");
+        check(st.numChunks == 2 && progressCalls == 2, "multi-chunk count == 2");
+        const double s = snrDb(in, out);
+        std::cout << "  Engine 10s OLA identity:     SNR = " << s << " dB\n";
+        check(s > 100.0, "multi-chunk OLA identity SNR > 100 dB");
+    }
+
+    // 4. Iterative 3-pass v1-Large-style path + mixture consistency (mix/2 -> identity -> mix/2)
+    {
+        EngineConfig cfg;
+        cfg.hostSampleRate = 44100;
+        cfg.channels = 2;
+        cfg.isIterative = true;
+        cfg.inputs = 2;
+        cfg.outputs = 2;
+        cfg.passes = 3;
+        cfg.stemChannelIndex = 0;
+        MockIdentityBackend backend(2, 2, 0);
+        ChunkedSeparatorEngine eng(cfg);
+        const std::size_t len = 132423;
+        const auto in = makeTestStereo(len, 44100);
+        std::vector<float> expected(in.size());
+        for (std::size_t i = 0; i < in.size(); ++i) expected[i] = 0.5f * in[i];
+        std::vector<float> out(in.size(), 0.0f);
+        check(eng.processOffline(backend, in.data(), len, out.data()), "iterative 3-pass offline");
+        check(backend.passCalls == 3, "iterative 3-pass executed exactly 3 passes");
+        check(snrDb(expected, out) > 100.0, "iterative 3-pass consistency SNR > 100 dB");
+    }
+
+    // 5. Cooperative cancellation on multi-chunk job
+    {
+        EngineConfig cfg;
+        cfg.inputs = 1; cfg.outputs = 1;
+        MockIdentityBackend backend(1, 1, 0);
+        ChunkedSeparatorEngine eng(cfg);
+        const auto in = makeTestStereo(10 * 44100, 44100);
+        std::vector<float> out(in.size(), 0.0f);
+        OfflineOptions opts;
+        opts.onProgress = [](std::size_t done, std::size_t) { return done < 1; };
+        OfflineStats st;
+        const bool ok = eng.processOffline(backend, in.data(), 10 * 44100, out.data(), opts, &st);
+        check(!ok && st.cancelled && backend.passCalls == 1, "offline cancellation stops after chunk 1");
+    }
+
+    // 6. Non-44.1 kHz host SR (48 kHz mono) round-trip
+    {
+        EngineConfig cfg;
+        cfg.hostSampleRate = 48000;
+        cfg.channels = 1;
+        cfg.inputs = 1;
+        cfg.outputs = 1;
+        MockIdentityBackend backend(1, 1, 0);
+        ChunkedSeparatorEngine eng(cfg);
+        std::vector<float> in(24000);
+        for (std::size_t i = 0; i < in.size(); ++i) {
+            in[i] = static_cast<float>(0.3 * std::sin(2.0 * 3.14159265358979 * 440.0 * static_cast<double>(i) / 48000.0));
+        }
+        std::vector<float> out(in.size(), 0.0f);
+        check(eng.processOffline(backend, in.data(), in.size(), out.data()), "48 kHz mono offline");
+        // Ignore tiny boundary edge samples of Kaiser resample round-trip
+        std::vector<float> inMid(in.begin() + 200, in.end() - 200);
+        std::vector<float> outMid(out.begin() + 200, out.end() - 200);
+        const double s48 = snrDb(inMid, outMid);
+        std::cout << "  Engine 48kHz mono roundtrip: SNR = " << s48 << " dB\n";
+        check(s48 > 65.0, "48 kHz mono round-trip SNR > 65 dB");
+    }
+
+    // 7. WAV I/O round-trip (16-bit, 24-bit, 32-bit float)
+    {
+        const auto tmpDir = std::filesystem::temp_directory_path();
+        AudioBuffer orig;
+        orig.sampleRate = 48000;
+        orig.channels = 2;
+        orig.frames = 1024;
+        orig.data = makeTestStereo(orig.frames, orig.sampleRate);
+        std::string err;
+
+        for (const auto& [fmt, ext, minSnr] : std::vector<std::tuple<WavFormat, const char*, double>>{
+                 {WavFormat::Pcm16, "16", 80.0},
+                 {WavFormat::Pcm24, "24", 125.0},
+                 {WavFormat::Float32, "f32", 140.0},
+             }) {
+            const auto p = tmpDir / (std::string("stem_fission_test_") + ext + ".wav");
+            check(writeWavFile(p, orig, fmt, err), ("writeWav " + std::string(ext) + ": " + err).c_str());
+            AudioBuffer back;
+            check(readWavFile(p, back, err), ("readWav " + std::string(ext) + ": " + err).c_str());
+            check(back.sampleRate == 48000 && back.channels == 2 && back.frames == 1024, "wav header match");
+            check(snrDb(orig.data, back.data) > minSnr, "wav round-trip SNR");
+            std::filesystem::remove(p);
+        }
+    }
 }
 
 void testManifestAndGold(const std::filesystem::path& goldDir) {
@@ -178,6 +379,7 @@ void testManifestAndGold(const std::filesystem::path& goldDir) {
 int main(int argc, char** argv) {
     testSha256();
     testRealtimePrimitives();
+    testProcessorAndWav();
     if (argc >= 2) {
         testManifestAndGold(argv[1]);
     }
