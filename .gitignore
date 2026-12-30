@@ -1,0 +1,10 @@
+build/
+build-*/
+out/
+.cache/
+*.user
+*.suo
+*.vcxproj*
+.DS_Store
+models/
+dsp_gold/
